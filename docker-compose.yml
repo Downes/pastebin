@@ -1,0 +1,22 @@
+services:
+  pastebin:
+    build: .
+    container_name: pastebin
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    env_file: .env
+    volumes:
+      - pastebin_data:/data
+    networks:
+      - web
+
+volumes:
+  pastebin_data:
+
+networks:
+  web:
+    external: true
