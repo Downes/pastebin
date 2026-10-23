@@ -4,12 +4,40 @@ import sqlite3
 import requests
 from flask import Flask, request, jsonify, g
 
+from admin_settings import SettingField, init_settings_table, get_setting, register_admin_settings_routes
+
 app = Flask(__name__)
 
 DATA_DIR    = os.environ.get("DATA_DIR", "/data")
 DB_PATH     = os.path.join(DATA_DIR, "pastebin.db")
 KVSTORE_URL = os.environ.get("KVSTORE_URL", "https://kvstore.mooc.ca")
-BASE_URL    = os.environ.get("BASE_URL", "https://pastebin.mooc.ca")
+
+SETTINGS_SCHEMA = [
+    SettingField(
+        key="ENABLED", label="Enabled", type="boolean", sensitive=False, validate=None,
+        help="When off, this app's functional endpoints return 503. /admin/settings "
+             "stays reachable so you can turn it back on.",
+    ),
+    SettingField(
+        key="BASE_URL", label="Base URL", type="url", sensitive=False, validate=None,
+        help="Public base URL used when building the 'url' returned for a new or "
+             "updated paste (e.g. https://pastebin.mooc.ca). Only change this if "
+             "pastebin is served from a different domain.",
+    ),
+]
+
+SETTINGS_DEFAULTS = {
+    "ENABLED": "true",
+    "BASE_URL": os.environ.get("BASE_URL", "https://pastebin.mooc.ca"),
+}
+
+
+@app.before_request
+def _enabled_gate():
+    if request.path == "/admin/settings":
+        return None
+    if get_setting(get_db(), "ENABLED", default="true") == "false":
+        return jsonify({"error": "Service temporarily disabled by administrator"}), 503
 
 
 def get_db():
@@ -39,8 +67,13 @@ def init_db():
             updated   TEXT NOT NULL DEFAULT (datetime('now'))
         )
     """)
+    init_settings_table(db)
     db.commit()
     db.close()
+
+
+def _base_url():
+    return get_setting(get_db(), "BASE_URL", default=SETTINGS_DEFAULTS["BASE_URL"])
 
 
 def verify_token():
@@ -79,7 +112,7 @@ def create_paste():
         (paste_id, username, content, mime),
     )
     db.commit()
-    return jsonify({"id": paste_id, "url": f"{BASE_URL}/{paste_id}"}), 201
+    return jsonify({"id": paste_id, "url": f"{_base_url()}/{paste_id}"}), 201
 
 
 @app.route("/<paste_id>", methods=["GET"])
@@ -121,7 +154,7 @@ def update_paste(paste_id):
             (content, paste_id),
         )
     db.commit()
-    return jsonify({"id": paste_id, "url": f"{BASE_URL}/{paste_id}"})
+    return jsonify({"id": paste_id, "url": f"{_base_url()}/{paste_id}"})
 
 
 @app.route("/<paste_id>", methods=["DELETE"])
@@ -139,6 +172,9 @@ def delete_paste(paste_id):
     get_db().execute("DELETE FROM pastes WHERE id = ?", (paste_id,))
     get_db().commit()
     return "", 204
+
+
+register_admin_settings_routes(app, SETTINGS_SCHEMA, get_db, verify_token, SETTINGS_DEFAULTS)
 
 
 if __name__ == "__main__":

@@ -19,18 +19,42 @@ at a short URL. Used by CList to publish collections and other structured conten
 - Owner enforcement: PUT/DELETE require the token holder to match the paste `owner`
 
 ## Endpoints
-| Method | Path       | Auth     | Description                     |
-|--------|------------|----------|---------------------------------|
-| POST   | /          | Bearer   | Create paste → `{id, url}`      |
-| GET    | /{id}      | none     | Serve paste content publicly    |
-| PUT    | /{id}      | Bearer   | Update paste (owner only)       |
-| DELETE | /{id}      | Bearer   | Delete paste (owner only)       |
+| Method | Path             | Auth          | Description                     |
+|--------|------------------|---------------|----------------------------------|
+| POST   | /                | Bearer        | Create paste → `{id, url}`      |
+| GET    | /{id}            | none          | Serve paste content publicly    |
+| PUT    | /{id}            | Bearer        | Update paste (owner only)       |
+| DELETE | /{id}            | Bearer        | Delete paste (owner only)       |
+| GET    | /admin/settings  | Bearer, admin | `{schema, values}` — see below  |
+| PUT    | /admin/settings  | Bearer, admin | Partial key→value map           |
 
 ### POST / body (JSON)
 ```json
 { "content": "...", "mime_type": "application/json" }
 ```
 `mime_type` defaults to `application/json` if omitted.
+
+## Admin settings
+Generic admin-editable runtime settings — see `/srv/shared/admin_settings.py`
+(reference copy; this app's own `admin_settings.py` is a verbatim copy, not
+an import). `ADMIN_USERNAMES` (`.env`, comma-separated) gates `/admin/settings`
+(Bearer token + username in that set, else 403). Currently exposes two fields:
+`ENABLED` (boolean) and `BASE_URL` (non-sensitive). A value saved through `PUT /admin/settings` lives
+in the `app_settings` DB table and takes effect immediately, no restart —
+`get_setting()` is read fresh on every request and overrides the `.env`
+value, which stays the fallback until an admin explicitly saves an override.
+
+`ENABLED` (boolean, default `true`) is a kill switch: when set to `false`,
+a `before_request` hook returns `503 {"error": "Service temporarily
+disabled by administrator"}` for every route except `/admin/settings`
+(so it can always be turned back on without SSH/restart).
+
+`SETTINGS_DEFAULTS` (in `app.py`) holds the same `.env`-sourced fallback each
+field's point-of-use `get_setting()` call uses, and is passed to
+`register_admin_settings_routes(...)` so `GET /admin/settings` shows the
+actual effective value instead of a blank field when no override has been
+saved yet. Each `SettingField` also carries a `help` string, surfaced by
+CList's "Help" link/modal in the App Settings panel.
 
 ## Rebuild
 ```bash
@@ -42,7 +66,8 @@ Never rebuild without stating the exact command, confirming no data loss,
 and receiving explicit user confirmation.
 
 ## Environment variables (.env)
-- `SECRET_KEY`   — Flask secret key
-- `BASE_URL`     — Public base URL (default: https://pastebin.mooc.ca)
-- `KVSTORE_URL`  — kvstore instance for token verification (default: https://kvstore.mooc.ca)
-- `DATA_DIR`     — Path to SQLite DB directory (default: /data)
+- `SECRET_KEY`      — Flask secret key
+- `BASE_URL`        — Public base URL (default: https://pastebin.mooc.ca) — fallback; overridden by `app_settings.BASE_URL` once an admin saves one
+- `KVSTORE_URL`     — kvstore instance for token verification (default: https://kvstore.mooc.ca)
+- `DATA_DIR`         — Path to SQLite DB directory (default: /data)
+- `ADMIN_USERNAMES` — Comma-separated kvstore usernames allowed to use `/admin/settings`
