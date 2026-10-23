@@ -35,9 +35,10 @@ at a short URL. Used by CList to publish collections and other structured conten
 `mime_type` defaults to `application/json` if omitted.
 
 ## Admin settings
-Generic admin-editable runtime settings — see `/srv/shared/admin_settings.py`
-(reference copy; this app's own `admin_settings.py` is a verbatim copy, not
-an import). `ADMIN_USERNAMES` (`.env`, comma-separated) gates `/admin/settings`
+Generic admin-editable runtime settings — imported from the shared
+`clist-server-admin` package (`clist_server_admin.sqlite`), pinned by commit
+SHA in `requirements.txt` (github.com/Downes/clist-server-admin). No local
+`admin_settings.py` copy anymore. `ADMIN_USERNAMES` (`.env`, comma-separated) gates `/admin/settings`
 (Bearer token + username in that set, else 403). Currently exposes two fields:
 `ENABLED` (boolean) and `BASE_URL` (non-sensitive). A value saved through `PUT /admin/settings` lives
 in the `app_settings` DB table and takes effect immediately, no restart —

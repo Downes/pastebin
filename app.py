@@ -4,7 +4,7 @@ import sqlite3
 import requests
 from flask import Flask, request, jsonify, g
 
-from admin_settings import SettingField, init_settings_table, get_setting, register_admin_settings_routes
+from clist_server_admin.sqlite import SettingField, init_settings_table, get_setting, register_admin_settings_routes
 
 app = Flask(__name__)
 
