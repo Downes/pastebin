@@ -1,10 +1,10 @@
 import os
 import uuid
 import sqlite3
-import requests
 from flask import Flask, request, jsonify, g
 
 from clist_server_admin.sqlite import SettingField, init_settings_table, get_setting, register_admin_settings_routes
+from clist_kvstore_auth.sync import verify_token as _kv_verify_token, is_admin as _kv_is_admin, owns as _kv_owns
 
 app = Flask(__name__)
 
@@ -76,28 +76,30 @@ def _base_url():
     return get_setting(get_db(), "BASE_URL", default=SETTINGS_DEFAULTS["BASE_URL"])
 
 
-def verify_token():
-    """Verify Bearer token against kvstore. Returns (username, None) or (None, (body, status))."""
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
-        return None, ({"error": "Missing or invalid Authorization header"}, 401)
-    token = auth[7:]
-    try:
-        r = requests.get(
-            f"{KVSTORE_URL}/auth/verify",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=5,
-        )
-    except requests.RequestException as e:
-        return None, ({"error": f"KVStore unreachable: {e}"}, 502)
-    if r.status_code != 200:
-        return None, ({"error": "Invalid or expired token"}, 401)
-    return r.json().get("username"), None
+def verify_identity():
+    """Verify Bearer token (local JWKS verification, open to any issuer, with
+    opaque-token callback fallback for pre-migration sessions). Returns
+    (Identity, None) or (None, (body, status))."""
+    return _kv_verify_token(request.headers.get("Authorization"), KVSTORE_URL)
+
+
+def _verify_admin_token():
+    """Adapter for register_admin_settings_routes's (username, err) contract.
+    Gates on clist_kvstore_auth.is_admin() (issuer + username aware) rather
+    than letting clist_server_admin's own bare is_admin(username) decide —
+    otherwise any issuer's JWT with sub=<admin username> would bypass the
+    issuer-trust requirement for admin settings."""
+    identity, err = verify_identity()
+    if err:
+        return None, err
+    if not _kv_is_admin(identity):
+        return None, ({"error": "Forbidden"}, 403)
+    return identity.username, None
 
 
 @app.route("/", methods=["POST"])
 def create_paste():
-    username, err = verify_token()
+    identity, err = verify_identity()
     if err:
         return jsonify(err[0]), err[1]
     data = request.get_json(silent=True) or {}
@@ -109,7 +111,7 @@ def create_paste():
     db = get_db()
     db.execute(
         "INSERT INTO pastes (id, owner, content, mime_type) VALUES (?, ?, ?, ?)",
-        (paste_id, username, content, mime),
+        (paste_id, identity.qualified_id, content, mime),
     )
     db.commit()
     return jsonify({"id": paste_id, "url": f"{_base_url()}/{paste_id}"}), 201
@@ -127,7 +129,7 @@ def get_paste(paste_id):
 
 @app.route("/<paste_id>", methods=["PUT"])
 def update_paste(paste_id):
-    username, err = verify_token()
+    identity, err = verify_identity()
     if err:
         return jsonify(err[0]), err[1]
     row = get_db().execute(
@@ -135,7 +137,7 @@ def update_paste(paste_id):
     ).fetchone()
     if not row:
         return jsonify({"error": "Not found"}), 404
-    if row["owner"] != username:
+    if not _kv_owns(row["owner"], identity, KVSTORE_URL):
         return jsonify({"error": "Forbidden"}), 403
     data    = request.get_json(silent=True) or {}
     content = data.get("content", "")
@@ -159,7 +161,7 @@ def update_paste(paste_id):
 
 @app.route("/<paste_id>", methods=["DELETE"])
 def delete_paste(paste_id):
-    username, err = verify_token()
+    identity, err = verify_identity()
     if err:
         return jsonify(err[0]), err[1]
     row = get_db().execute(
@@ -167,14 +169,14 @@ def delete_paste(paste_id):
     ).fetchone()
     if not row:
         return jsonify({"error": "Not found"}), 404
-    if row["owner"] != username:
+    if not _kv_owns(row["owner"], identity, KVSTORE_URL):
         return jsonify({"error": "Forbidden"}), 403
     get_db().execute("DELETE FROM pastes WHERE id = ?", (paste_id,))
     get_db().commit()
     return "", 204
 
 
-register_admin_settings_routes(app, SETTINGS_SCHEMA, get_db, verify_token, SETTINGS_DEFAULTS)
+register_admin_settings_routes(app, SETTINGS_SCHEMA, get_db, _verify_admin_token, SETTINGS_DEFAULTS)
 
 
 if __name__ == "__main__":

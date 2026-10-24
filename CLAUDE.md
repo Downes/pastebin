@@ -15,8 +15,25 @@ at a short URL. Used by CList to publish collections and other structured conten
 
 ## Auth
 - Write endpoints (POST, PUT, DELETE) require `Authorization: Bearer <token>`
-- Token verified via `GET https://kvstore.mooc.ca/auth/verify`
-- Owner enforcement: PUT/DELETE require the token holder to match the paste `owner`
+- Token verification is local JWT/JWKS ("Pattern B") via the shared
+  `clist-kvstore-auth` package (`clist_kvstore_auth.sync`), pinned by commit
+  SHA in `requirements.txt` (github.com/Downes/clist-kvstore-auth). A JWT's
+  `iss` claim names the kvstore instance that signed it; we fetch *that*
+  instance's own `/.well-known/jwks.json` and verify the signature — open to
+  any issuer, no allowlist (anyone can run their own kvstore and interoperate).
+  Opaque (pre-migration) tokens still fall back to the old
+  `GET {KVSTORE_URL}/auth/verify` callback, since kvstore holds the hash and
+  it can't be verified locally.
+- Owner enforcement: `pastes.owner` stores the qualified identity
+  (`did:web:<kvstore-host>:users:<username>`), not a bare username — a bare
+  username is not a complete identity once any kvstore instance can mint
+  one. PUT/DELETE compare via `owns()`, which also accepts a legacy
+  bare-username match for pre-migration rows whose owner was recorded before
+  this change, as long as the token's issuer is this app's own `KVSTORE_URL`.
+- `ADMIN_USERNAMES`-gated `/admin/settings` additionally requires the
+  token's issuer to be in `ALLOWED_KVSTORE_URLS` (falls back to
+  `KVSTORE_URL` if unset) — admin rights are scoped to issuer(s) this app
+  trusts, unlike ordinary auth above, which is open to any issuer.
 
 ## Endpoints
 | Method | Path             | Auth          | Description                     |
@@ -69,6 +86,12 @@ and receiving explicit user confirmation.
 ## Environment variables (.env)
 - `SECRET_KEY`      — Flask secret key
 - `BASE_URL`        — Public base URL (default: https://pastebin.mooc.ca) — fallback; overridden by `app_settings.BASE_URL` once an admin saves one
-- `KVSTORE_URL`     — kvstore instance for token verification (default: https://kvstore.mooc.ca)
+- `KVSTORE_URL`     — this app's own default kvstore instance — used for the
+                      opaque-token fallback and as the trusted admin issuer
+                      when `ALLOWED_KVSTORE_URLS` is unset (default: https://kvstore.mooc.ca)
 - `DATA_DIR`         — Path to SQLite DB directory (default: /data)
 - `ADMIN_USERNAMES` — Comma-separated kvstore usernames allowed to use `/admin/settings`
+- `ALLOWED_KVSTORE_URLS` — Comma-separated kvstore instances trusted to vouch
+                      for an admin (optional — falls back to `KVSTORE_URL`
+                      if unset). Does NOT gate ordinary token verification,
+                      which is open to any issuer.
