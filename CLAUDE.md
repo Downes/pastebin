@@ -38,8 +38,9 @@ at a short URL. Used by CList to publish collections and other structured conten
 ## Endpoints
 | Method | Path             | Auth          | Description                     |
 |--------|------------------|---------------|----------------------------------|
-| POST   | /                | Bearer        | Create paste → `{id, url}`      |
+| POST   | /                | Bearer        | Create paste → `{id, url}` (`url` is `{BASE_URL}/{username}/{id}`) |
 | GET    | /{id}            | none          | Serve paste content publicly    |
+| GET    | /{username}/{id} | none          | Same as above; `username` is cosmetic (not checked against owner) — lets URLs be organized per-user without changing the lookup key |
 | PUT    | /{id}            | Bearer        | Update paste (owner only)       |
 | DELETE | /{id}            | Bearer        | Delete paste (owner only)       |
 | GET    | /admin/settings  | Bearer, admin | `{schema, values}` — see below  |

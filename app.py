@@ -31,6 +31,26 @@ SETTINGS_DEFAULTS = {
     "BASE_URL": os.environ.get("BASE_URL", "https://pastebin.mooc.ca"),
 }
 
+# File extension shown in a paste's URL, derived from its stored mime_type —
+# cosmetic only (mirrors CList's collectionFormats[*].ext / publish.js mime
+# types); the DB keeps no filename, and lookups strip a recognized extension
+# before querying by id, so both the extensioned and bare URL always resolve.
+EXT_FOR_MIME = {
+    "text/html": "html",
+    "text/plain": "txt",
+    "application/json": "json",
+    "application/rss+xml": "xml",
+    "text/x-opml": "opml",
+    "text/markdown": "md",
+}
+
+
+def _strip_known_ext(paste_id):
+    base, _, ext = paste_id.rpartition(".")
+    if base and ext in EXT_FOR_MIME.values():
+        return base
+    return paste_id
+
 
 @app.before_request
 def _enabled_gate():
@@ -114,11 +134,14 @@ def create_paste():
         (paste_id, identity.qualified_id, content, mime),
     )
     db.commit()
-    return jsonify({"id": paste_id, "url": f"{_base_url()}/{paste_id}"}), 201
+    ext = EXT_FOR_MIME.get(mime)
+    url = f"{_base_url()}/{identity.username}/{paste_id}" + (f".{ext}" if ext else "")
+    return jsonify({"id": paste_id, "url": url}), 201
 
 
 @app.route("/<paste_id>", methods=["GET"])
 def get_paste(paste_id):
+    paste_id = _strip_known_ext(paste_id)
     row = get_db().execute(
         "SELECT content, mime_type FROM pastes WHERE id = ?", (paste_id,)
     ).fetchone()
@@ -127,13 +150,21 @@ def get_paste(paste_id):
     return app.response_class(row["content"], mimetype=row["mime_type"])
 
 
+@app.route("/<username>/<paste_id>", methods=["GET"])
+def get_paste_namespaced(username, paste_id):
+    # The username segment is cosmetic (readable, per-user-organized URLs) — the
+    # lookup is still by paste_id alone, so it is not checked against the owner.
+    return get_paste(paste_id)
+
+
 @app.route("/<paste_id>", methods=["PUT"])
 def update_paste(paste_id):
+    paste_id = _strip_known_ext(paste_id)  # defensive — callers always pass the bare id
     identity, err = verify_identity()
     if err:
         return jsonify(err[0]), err[1]
     row = get_db().execute(
-        "SELECT owner FROM pastes WHERE id = ?", (paste_id,)
+        "SELECT owner, mime_type FROM pastes WHERE id = ?", (paste_id,)
     ).fetchone()
     if not row:
         return jsonify({"error": "Not found"}), 404
@@ -156,11 +187,14 @@ def update_paste(paste_id):
             (content, paste_id),
         )
     db.commit()
-    return jsonify({"id": paste_id, "url": f"{_base_url()}/{paste_id}"})
+    ext = EXT_FOR_MIME.get(mime or row["mime_type"])
+    url = f"{_base_url()}/{identity.username}/{paste_id}" + (f".{ext}" if ext else "")
+    return jsonify({"id": paste_id, "url": url})
 
 
 @app.route("/<paste_id>", methods=["DELETE"])
 def delete_paste(paste_id):
+    paste_id = _strip_known_ext(paste_id)  # defensive — callers always pass the bare id
     identity, err = verify_identity()
     if err:
         return jsonify(err[0]), err[1]
