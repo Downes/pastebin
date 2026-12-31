@@ -5,6 +5,14 @@ from flask import Flask, request, jsonify, g
 
 from clist_server_admin.sqlite import SettingField, init_settings_table, get_setting, register_admin_settings_routes
 from clist_kvstore_auth.sync import verify_token as _kv_verify_token, is_admin as _kv_is_admin, owns as _kv_owns
+from clist_kvstore_auth.service_token import (
+    is_service_token, verify_service_token, trusted_issuers, WWW_AUTHENTICATE,
+)
+from clist_kvstore_auth.safe_fetch import canonical_origin
+
+# Identifier of the CList service-authentication spec in the discovery document
+# (docs/service-authentication.md section 5.1).
+SERVICE_AUTH_SPEC = "https://w3id.org/clist/service-auth"
 
 app = Flask(__name__)
 
@@ -96,11 +104,78 @@ def _base_url():
     return get_setting(get_db(), "BASE_URL", default=SETTINGS_DEFAULTS["BASE_URL"])
 
 
+def _service_origin():
+    """This service's canonical origin (the `aud` a service token must name),
+    or None if BASE_URL isn't a canonical https origin. Refused rather than
+    repaired, so a misconfigured BASE_URL can't silently widen `aud`."""
+    return canonical_origin(_base_url())
+
+
 def verify_identity():
-    """Verify Bearer token (local JWKS verification, open to any issuer, with
-    opaque-token callback fallback for pre-migration sessions). Returns
-    (Identity, None) or (None, (body, status))."""
-    return _kv_verify_token(request.headers.get("Authorization"), KVSTORE_URL)
+    """Verify the Bearer token. A service token (typ at+jwt) is checked per
+    the service-auth spec, trusting only the issuers in ALLOWED_KVSTORE_URLS
+    (else KVSTORE_URL). Any other token takes the login-token path: local
+    JWKS verification open to any issuer, with the opaque-token callback
+    fallback for pre-migration sessions. Returns (Identity, None) or
+    (None, (body, status))."""
+    authorization = request.headers.get("Authorization")
+    if not is_service_token(authorization):
+        return _kv_verify_token(authorization, KVSTORE_URL)
+    origin = _service_origin()
+    if not origin:
+        return None, ({"error": "This pastebin's BASE_URL is not a canonical https "
+                                "origin, so it cannot accept service tokens."}, 500)
+    identity, err = verify_service_token(authorization, origin, trust="allowlist",
+                                         issuers=trusted_issuers())
+    if err:
+        # Picked up by _add_www_authenticate below (spec section 11.1)
+        g.service_token_refused = True
+    return identity, err
+
+
+@app.after_request
+def _add_www_authenticate(response):
+    if response.status_code == 401 and g.get("service_token_refused"):
+        response.headers["WWW-Authenticate"] = WWW_AUTHENTICATE
+    return response
+
+
+@app.route("/.well-known/clist-service.json", methods=["GET"])
+def service_description():
+    """Discovery document (spec section 5.1). Offers service tokens only;
+    signed requests are a later stage."""
+    origin = _service_origin()
+    if not origin:
+        return jsonify({"error": "BASE_URL is not a canonical https origin"}), 503
+    return jsonify({
+        "url": f"{origin}/.well-known/clist-service.json",
+        "specs": {
+            SERVICE_AUTH_SPEC: [{
+                "version": "1.0",
+                "credentials": ["service-token"],
+                "issuerTrust": "allowlist",
+                "issuers": list(trusted_issuers()),
+            }],
+        },
+        "instance": {
+            "name": "pastebin",
+            "source": "https://github.com/Downes/pastebin",
+        },
+    })
+
+
+@app.route("/.well-known/oauth-protected-resource", methods=["GET"])
+def protected_resource_metadata():
+    """RFC 9728 metadata (spec section 5.2); authorization_servers is exactly
+    the discovery document's issuers."""
+    origin = _service_origin()
+    if not origin:
+        return jsonify({"error": "BASE_URL is not a canonical https origin"}), 503
+    return jsonify({
+        "resource": origin,
+        "authorization_servers": list(trusted_issuers()),
+        "bearer_methods_supported": ["header"],
+    })
 
 
 def _verify_admin_token():

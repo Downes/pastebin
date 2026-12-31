@@ -34,6 +34,25 @@ at a short URL. Used by CList to publish collections and other structured conten
   token's issuer to be in `ALLOWED_KVSTORE_URLS` (falls back to
   `KVSTORE_URL` if unset) — admin rights are scoped to issuer(s) this app
   trusts, unlike ordinary auth above, which is open to any issuer.
+- **Service tokens** (CList service-authentication spec v1.0,
+  `/srv/www/clist.mooc.ca/docs/service-authentication.md`; added 2026-12-30).
+  `verify_identity()` checks the token's type. If it is `at+jwt`, the token goes to
+  `clist_kvstore_auth.service_token.verify_service_token()` with
+  `trust="allowlist"`:
+  - Only issuers in `ALLOWED_KVSTORE_URLS` (else `KVSTORE_URL`) are accepted. Any
+    other issuer is refused without a network request.
+  - `aud` must equal the canonical origin of `BASE_URL`. If BASE_URL isn't a
+    canonical https origin (e.g. it has a trailing slash), service tokens get a 500
+    and the discovery documents get a 503.
+  - Ownership works as for login tokens: the qualified DID from (iss, sub).
+  - A refused service token gets a 401 with `WWW-Authenticate: Bearer
+    error="invalid_token"`, added by an `after_request` hook.
+
+  All other tokens take the unchanged login-token path above. Service tokens
+  are accepted only in the Authorization header, never in a URL.
+- Key fetching for both paths goes through the library's safe fetcher:
+  - https only, public addresses only, no redirects, size and time limits;
+  - a login token whose `iss` isn't a canonical public https origin is refused.
 
 ## Endpoints
 | Method | Path             | Auth          | Description                     |
@@ -45,6 +64,10 @@ at a short URL. Used by CList to publish collections and other structured conten
 | DELETE | /{id}            | Bearer        | Delete paste (owner only)       |
 | GET    | /admin/settings  | Bearer, admin | `{schema, values}` — see below  |
 | PUT    | /admin/settings  | Bearer, admin | Partial key→value map           |
+| GET    | /.well-known/clist-service.json | none | Service description (spec §5.1): offers `service-token`, `issuerTrust: allowlist`, `issuers` |
+| GET    | /.well-known/oauth-protected-resource | none | RFC 9728 metadata (spec §5.2): `resource` = BASE_URL origin, `authorization_servers` = same issuers |
+
+"Bearer" accepts either a kvstore login token or a service token.
 
 ### POST / body (JSON)
 ```json
@@ -92,7 +115,17 @@ and receiving explicit user confirmation.
                       when `ALLOWED_KVSTORE_URLS` is unset (default: https://kvstore.mooc.ca)
 - `DATA_DIR`         — Path to SQLite DB directory (default: /data)
 - `ADMIN_USERNAMES` — Comma-separated kvstore usernames allowed to use `/admin/settings`
-- `ALLOWED_KVSTORE_URLS` — Comma-separated kvstore instances trusted to vouch
-                      for an admin (optional — falls back to `KVSTORE_URL`
-                      if unset). Does NOT gate ordinary token verification,
-                      which is open to any issuer.
+- `ALLOWED_KVSTORE_URLS` — Comma-separated kvstore instances (canonical https
+                      origins) trusted to vouch for an admin, and the only
+                      issuers whose **service tokens** are accepted (optional;
+                      falls back to `KVSTORE_URL` if unset). It does NOT gate
+                      login tokens, which are still open to any issuer.
+
+## Tests
+```bash
+docker run --rm -v /srv/apps/pastebin:/app:ro -w /app \
+  -e PYTHONDONTWRITEBYTECODE=1 pastebin-pastebin \
+  python -m unittest discover -s tests
+```
+To test against an unreleased checkout of the library, add
+`-v /srv/shared/clist-kvstore-auth:/pkg:ro -e PYTHONPATH=/pkg`.
