@@ -39,8 +39,17 @@ at a short URL. Used by CList to publish collections and other structured conten
   `verify_identity()` checks the token's type. If it is `at+jwt`, the token goes to
   `clist_kvstore_auth.service_token.verify_service_token()` with
   `trust="allowlist"`:
-  - Only issuers in `ALLOWED_KVSTORE_URLS` (else `KVSTORE_URL`) are accepted. Any
-    other issuer is refused without a network request.
+  - Only trusted issuers are accepted; any other issuer is refused without a
+    network request. Since 2026-12-31 (library `issuer_trust`, draft
+    `docs/host-agreements.md` §5.3.4) the trusted set is: home kvstore
+    (`KVSTORE_URL`, never excludable) + the hosts it accepts (read from its
+    `/.well-known/clist-service.json` at most every 10 min, last good list kept
+    24 h) + `ALLOWED_KVSTORE_URLS` − `EXCLUDED_KVSTORE_URLS`. Built once at
+    start (`ISSUER_TRUST` in app.py); if `KVSTORE_URL` isn't a canonical https
+    origin, service tokens get a 500 and both discovery documents list no
+    issuers. Both discovery documents list exactly this set.
+  - An agreement grants no admin rights: `/admin/settings` still requires the
+    issuer in `ALLOWED_KVSTORE_URLS` (else `KVSTORE_URL`).
   - `aud` must equal the canonical origin of `BASE_URL`. If BASE_URL isn't a
     canonical https origin (e.g. it has a trailing slash), service tokens get a 500
     and the discovery documents get a 503.
@@ -116,10 +125,15 @@ and receiving explicit user confirmation.
 - `DATA_DIR`         — Path to SQLite DB directory (default: /data)
 - `ADMIN_USERNAMES` — Comma-separated kvstore usernames allowed to use `/admin/settings`
 - `ALLOWED_KVSTORE_URLS` — Comma-separated kvstore instances (canonical https
-                      origins) trusted to vouch for an admin, and the only
-                      issuers whose **service tokens** are accepted (optional;
-                      falls back to `KVSTORE_URL` if unset). It does NOT gate
+                      origins) trusted to vouch for an admin (falls back to
+                      `KVSTORE_URL` if unset), and local additions to the
+                      issuers whose **service tokens** are accepted (on top of
+                      `KVSTORE_URL` and the hosts it accepts). It does NOT gate
                       login tokens, which are still open to any issuer.
+- `EXCLUDED_KVSTORE_URLS` — Comma-separated issuers whose service tokens are
+                      refused even if the home kvstore accepts them or they are
+                      in `ALLOWED_KVSTORE_URLS` (optional; `KVSTORE_URL` itself
+                      can't be excluded). Read at container start.
 
 ## Tests
 ```bash

@@ -2,4 +2,4 @@ Flask==3.0.3
 gunicorn==23.0.0
 python-dotenv==1.0.1
 clist-server-admin @ https://github.com/Downes/clist-server-admin/archive/11b2b50ea19e74ea27fbf1223cd3914b5a8dca56.tar.gz
-clist-kvstore-auth[sync] @ https://github.com/Downes/clist-kvstore-auth/archive/444bdd301d97744a717aeb6095beaf34d6ce29d2.tar.gz
+clist-kvstore-auth[sync] @ https://github.com/Downes/clist-kvstore-auth/archive/faeef390f0b5db968bece37fdbbf8048136f4d86.tar.gz

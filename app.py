@@ -6,9 +6,10 @@ from flask import Flask, request, jsonify, g
 from clist_server_admin.sqlite import SettingField, init_settings_table, get_setting, register_admin_settings_routes
 from clist_kvstore_auth.sync import verify_token as _kv_verify_token, is_admin as _kv_is_admin, owns as _kv_owns
 from clist_kvstore_auth.service_token import (
-    is_service_token, verify_service_token, trusted_issuers, WWW_AUTHENTICATE,
+    is_service_token, verify_service_token, WWW_AUTHENTICATE,
 )
 from clist_kvstore_auth.safe_fetch import canonical_origin
+from clist_kvstore_auth.issuer_trust import IssuerTrust
 
 # Identifier of the CList service-authentication spec in the discovery document
 # (docs/service-authentication.md section 5.1).
@@ -38,6 +39,28 @@ SETTINGS_DEFAULTS = {
     "ENABLED": "true",
     "BASE_URL": os.environ.get("BASE_URL", "https://pastebin.mooc.ca"),
 }
+
+
+def _make_issuer_trust(**kwargs):
+    """The issuers whose service tokens we accept: our home kvstore
+    (KVSTORE_URL), the hosts it accepts, plus ALLOWED_KVSTORE_URLS, minus
+    EXCLUDED_KVSTORE_URLS (draft host-agreements.md section 5.3.4). None if
+    KVSTORE_URL isn't a canonical https origin: service tokens are then
+    refused rather than trusting a guessed home."""
+    try:
+        return IssuerTrust.from_env(**kwargs)
+    except ValueError as exc:
+        app.logger.error("Service tokens disabled: %s", exc)
+        return None
+
+
+ISSUER_TRUST = _make_issuer_trust()
+
+
+def trusted_issuers():
+    """The current trusted-issuer set, () if service tokens are disabled.
+    Also what both discovery documents advertise."""
+    return ISSUER_TRUST.issuers() if ISSUER_TRUST else ()
 
 # File extension shown in a paste's URL, derived from its stored mime_type —
 # cosmetic only (mirrors CList's collectionFormats[*].ext / publish.js mime
@@ -113,8 +136,9 @@ def _service_origin():
 
 def verify_identity():
     """Verify the Bearer token. A service token (typ at+jwt) is checked per
-    the service-auth spec, trusting only the issuers in ALLOWED_KVSTORE_URLS
-    (else KVSTORE_URL). Any other token takes the login-token path: local
+    the service-auth spec, trusting only trusted_issuers() (home kvstore +
+    its accepted hosts + local additions). Any other token takes the
+    login-token path: local
     JWKS verification open to any issuer, with the opaque-token callback
     fallback for pre-migration sessions. Returns (Identity, None) or
     (None, (body, status))."""
@@ -124,6 +148,9 @@ def verify_identity():
     origin = _service_origin()
     if not origin:
         return None, ({"error": "This pastebin's BASE_URL is not a canonical https "
+                                "origin, so it cannot accept service tokens."}, 500)
+    if not ISSUER_TRUST:
+        return None, ({"error": "This pastebin's KVSTORE_URL is not a canonical https "
                                 "origin, so it cannot accept service tokens."}, 500)
     identity, err = verify_service_token(authorization, origin, trust="allowlist",
                                          issuers=trusted_issuers())

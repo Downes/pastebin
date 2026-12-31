@@ -24,8 +24,12 @@ os.environ.update({
     "BASE_URL": ORIGIN,
     "KVSTORE_URL": ISS,
     "ALLOWED_KVSTORE_URLS": "",
+    "EXCLUDED_KVSTORE_URLS": "",
     "ADMIN_USERNAMES": "",
 })
+
+B = "https://kvstore.b.example"
+HOST_AGREEMENTS = "https://w3id.org/clist/host-agreements"
 
 import jwt  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
@@ -40,17 +44,27 @@ pastebin.init_db()
 
 
 class FakeIssuer:
-    """Stands in for issuer_keys.fetch, serving one issuer's metadata and JWKS
-    and recording what was requested."""
+    """Stands in for issuer_keys.fetch and the trust set's fetch. Serves
+    issuers' metadata and JWKS (ISS, and B with the same key) and the home
+    issuer's (ISS's) host document, and records what was requested."""
 
     def __init__(self, jwk):
         self.requested = []
-        self.docs = {
-            f"{ISS}/.well-known/oauth-authorization-server": {
-                "issuer": ISS, "jwks_uri": f"{ISS}/.well-known/jwks.json",
-                "token_endpoint": f"{ISS}/auth/token"},
-            f"{ISS}/.well-known/jwks.json": {"keys": [jwk]},
-        }
+        self.docs = {}
+        for iss in (ISS, B):
+            self.docs[f"{iss}/.well-known/oauth-authorization-server"] = {
+                "issuer": iss, "jwks_uri": f"{iss}/.well-known/jwks.json",
+                "token_endpoint": f"{iss}/auth/token"}
+            self.docs[f"{iss}/.well-known/jwks.json"] = {"keys": [jwk]}
+        self.home_accepts([])
+
+    def home_accepts(self, accepts):
+        self.docs[f"{ISS}/.well-known/clist-service.json"] = {
+            "url": f"{ISS}/.well-known/clist-service.json",
+            "specs": {HOST_AGREEMENTS: [{"version": "1.0", "accepts": accepts}]}}
+
+    def key_requests(self):
+        return [u for u in self.requested if not u.endswith("/clist-service.json")]
 
     def __call__(self, url):
         self.requested.append(url)
@@ -68,12 +82,21 @@ class Base(unittest.TestCase):
         self.fake = FakeIssuer(jwk)
         self._orig_fetch = issuer_keys.fetch
         issuer_keys.fetch = self.fake
+        self._orig_trust = pastebin.ISSUER_TRUST
+        self.reload_trust()
         self.client = pastebin.app.test_client()
+
+    def reload_trust(self):
+        # The trust set reads its environment once, as at app start
+        pastebin.ISSUER_TRUST = pastebin._make_issuer_trust(fetch=self.fake, background=False)
 
     def tearDown(self):
         issuer_keys.fetch = self._orig_fetch
         issuer_keys.clear_cache()
+        pastebin.ISSUER_TRUST = self._orig_trust
         os.environ["ALLOWED_KVSTORE_URLS"] = ""
+        os.environ["EXCLUDED_KVSTORE_URLS"] = ""
+        os.environ["KVSTORE_URL"] = ISS
 
     def token(self, sub="alice", iss=ISS, aud=ORIGIN):
         now = int(time.time())
@@ -127,16 +150,58 @@ class ServiceTokenRefusals(Base):
 
     def test_unlisted_issuer_refused_without_fetch(self):
         self.assert_invalid_token(self.create(self.token(iss="https://evil.example.net")))
-        self.assertEqual(self.fake.requested, [])
+        self.assertEqual(self.fake.key_requests(), [])
 
-    def test_allowed_list_replaces_kvstore_url(self):
+    def test_home_issuer_always_trusted(self):
+        # Before the host agreements, ALLOWED_KVSTORE_URLS replaced
+        # KVSTORE_URL; now it only adds to the home issuer
         os.environ["ALLOWED_KVSTORE_URLS"] = "https://other-kvstore.example.org"
-        self.assert_invalid_token(self.create(self.token()))
-        self.assertEqual(self.fake.requested, [])
-
-    def test_allowed_list_including_issuer(self):
-        os.environ["ALLOWED_KVSTORE_URLS"] = f"https://other-kvstore.example.org,{ISS}"
+        self.reload_trust()
         self.assertEqual(self.create(self.token()).status_code, 201)
+
+    def test_local_addition_trusted(self):
+        os.environ["ALLOWED_KVSTORE_URLS"] = B
+        self.reload_trust()
+        self.assertEqual(self.create(self.token(iss=B)).status_code, 201)
+
+    def test_host_accepted_by_home_trusted(self):
+        self.assert_invalid_token(self.create(self.token(iss=B)))
+        self.fake.home_accepts([B])
+        self.reload_trust()
+        self.assertEqual(self.create(self.token(iss=B)).status_code, 201)
+
+    def test_excluded_host_refused_without_fetch(self):
+        self.fake.home_accepts([B])
+        os.environ["ALLOWED_KVSTORE_URLS"] = B
+        os.environ["EXCLUDED_KVSTORE_URLS"] = B
+        self.reload_trust()
+        self.assert_invalid_token(self.create(self.token(iss=B)))
+        self.assertEqual(self.fake.key_requests(), [])
+
+    def test_accepted_host_gets_no_admin_rights(self):
+        # An agreement lets B's users in, but admin rights still need the
+        # issuer in ALLOWED_KVSTORE_URLS / KVSTORE_URL. Checked on the issuer
+        # gate itself: clist_server_admin reads ADMIN_USERNAMES only at import,
+        # so the /admin/settings route can't be exercised from here.
+        os.environ["ADMIN_USERNAMES"] = "alice"
+        try:
+            self.fake.home_accepts([B])
+            self.reload_trust()
+            for iss, admin in ((B, False), (ISS, True)):
+                with pastebin.app.test_request_context(headers=self.auth(self.token(iss=iss))):
+                    identity, err = pastebin.verify_identity()
+                self.assertIsNone(err)
+                self.assertEqual(pastebin._kv_is_admin(identity), admin, iss)
+        finally:
+            os.environ["ADMIN_USERNAMES"] = ""
+
+    def test_non_canonical_kvstore_url(self):
+        os.environ["KVSTORE_URL"] = ISS + "/"
+        with self.assertLogs(pastebin.app.logger, "ERROR"):
+            self.reload_trust()
+        self.assertEqual(self.create(self.token()).status_code, 500)
+        desc = self.client.get("/.well-known/clist-service.json").get_json()
+        self.assertEqual(desc["specs"]["https://w3id.org/clist/service-auth"][0]["issuers"], [])
 
     def test_login_token_failure_has_no_header(self):
         # Not at+jwt, so it takes the unchanged login-token path
@@ -171,11 +236,13 @@ class Discovery(Base):
                                "bearer_methods_supported": ["header"]})
 
     def test_issuers_match_between_documents(self):
-        os.environ["ALLOWED_KVSTORE_URLS"] = f"{ISS},https://b.example.org,http://bad"
+        self.fake.home_accepts([B])
+        os.environ["ALLOWED_KVSTORE_URLS"] = f"{ISS},https://c.example.org,http://bad"
+        self.reload_trust()
         desc = self.client.get("/.well-known/clist-service.json").get_json()
         meta = self.client.get("/.well-known/oauth-protected-resource").get_json()
         issuers = desc["specs"]["https://w3id.org/clist/service-auth"][0]["issuers"]
-        self.assertEqual(issuers, [ISS, "https://b.example.org"])
+        self.assertEqual(issuers, [ISS, B, "https://c.example.org"])
         self.assertEqual(meta["authorization_servers"], issuers)
 
     def test_well_known_not_shadowed_by_paste_routes(self):
